@@ -3,21 +3,21 @@
  */
 
 import { CONFIG, ErrorMessages, ErrorTypes, EXPECTED_USER_ERRORS } from './utils/constants.js';
-import { validateCoordinates, validateApiKey, validateAddress, validateFavoriteName } from './utils/validators.js';
+import { validateCoordinates, validateApiKey, validateAddress, validateFavoriteName, validatePlanDate, getPlanDateRange, toLocalISODate } from './utils/validators.js';
 import { calculateDistance, formatDistance, formatDuration, getGoogleMapsSearchUrl, getGoogleMapsDirectionsUrl, getGoogleMapsRouteUrl, getEbirdHotspotUrl } from './utils/formatters.js';
 import { createSVGIcon, ICONS } from './utils/icons.js';
 import { clearElement } from './utils/dom-helpers.js';
-import { storage } from './services/storage.js';
+import { storage, SEARCH_OPTION_VALUES } from './services/storage.js';
 import { geocodeAddress, getCurrentPosition } from './api/geocoding.js';
-import { reverseGeocode, batchReverseGeocode } from './api/reverse-geo.js';
-import { EBirdAPI, processObservations } from './api/ebird.js';
+import { reverseGeocode, batchReverseGeocode, runWithConcurrencyLimit } from './api/reverse-geo.js';
+import { EBirdAPI, processObservations, buildNotableLocationKeys } from './api/ebird.js';
 import { generatePDFReport, downloadPDF, generateRoutePDFReport, downloadRoutePDF } from './services/pdf-generator.js';
 import { getDrivingRoutes, getRouteThrough } from './api/routing.js';
-import { getWeatherForLocations, getOverallBirdingConditions, getBirdingConditionScore, getGoldenHourStatus } from './api/weather.js';
+import { getWeatherForLocations, getOverallBirdingConditions, getBirdingConditionScore, getGoldenHourStatus, formatForecastLabel } from './api/weather.js';
 import { SpeciesSearch, getCachedTaxonomy, cacheTaxonomy } from './services/species-search.js';
 import { getSeasonalInsights, getOptimalBirdingTimes, getCurrentSeason, analyzeHotspotActivity } from './services/seasonal-insights.js';
 import { buildItinerary, formatItineraryDuration, formatItineraryTime, calculateUniquenessScore, getSeenSpeciesFromHotspots, canShowGenericItineraryButton, toSavedItineraryStops, reviveSavedItinerary } from './services/itinerary-builder.js';
-import { buildRouteSamplePoints, dedupeHotspotsById, filterHotspotsByRouteDistance, rankHotspotsForEnrichment, sortEnrichedRouteHotspots } from './services/route-hotspot-search.js';
+import { buildRouteSamplePoints, dedupeHotspotsById, dedupeObservations, limitSamplePoints, filterHotspotsByRouteDistance, rankHotspotsForEnrichment, sortEnrichedRouteHotspots } from './services/route-hotspot-search.js';
 import { generateGPX, generateHotspotsGPX, downloadGPX } from './services/gpx-generator.js';
 import { applyHotspotFilters } from './services/hotspot-filters.js';
 import { LifeListService, collectLifersAcrossHotspots, formatLiferTargetsText } from './services/life-list.js';
@@ -97,6 +97,13 @@ class BirdingHotspotsApp {
 
             // Sort options
             sortMethodRadios: document.querySelectorAll('[name="sortMethod"]'),
+
+            // Plan for a date
+            planDateSection: document.getElementById('planDateSection'),
+            planDateChips: document.querySelectorAll('[data-plan]'),
+            planDateInput: document.getElementById('planDateInput'),
+            planDateNote: document.getElementById('planDateNote'),
+            planDateError: document.getElementById('planDateError'),
 
             // Search range
             searchRangeRadios: document.querySelectorAll('[name="searchRange"]'),
@@ -334,6 +341,9 @@ class BirdingHotspotsApp {
         // Store notable observations for rare bird alerts
         this.notableObservations = [];
 
+        // "Plan for" date (YYYY-MM-DD). null means current conditions.
+        this.planDate = null;
+
         // Leaflet map instances
         this.previewMap = null;
         this.previewMarker = null;
@@ -515,6 +525,21 @@ class BirdingHotspotsApp {
         if (this.elements.quickStartNearMe) {
             this.elements.quickStartNearMe.addEventListener('click', () => this.handleQuickStart());
         }
+
+        // Plan for a date: chips and date picker (not remembered across visits)
+        this.elements.planDateChips.forEach(chip => chip.addEventListener('click', () => {
+            if (chip.dataset.plan === 'tomorrow') {
+                const tomorrow = new Date();
+                tomorrow.setDate(tomorrow.getDate() + 1);
+                this.setPlanDate(toLocalISODate(tomorrow));
+            } else {
+                this.setPlanDate(null);
+            }
+        }));
+        if (this.elements.planDateInput) {
+            this.elements.planDateInput.addEventListener('change', () => this.setPlanDate(this.elements.planDateInput.value));
+        }
+        this.syncPlanDateUI();
 
         // Remember Advanced Options across visits
         [this.elements.sortMethodRadios, this.elements.searchRangeRadios, this.elements.hotspotsCountRadios]
@@ -2039,6 +2064,19 @@ class BirdingHotspotsApp {
      * Parse URL hash params and auto-populate form on page load
      */
     loadFromURL() {
+        // Hash values are attacker-controllable (share links), so a malformed
+        // one must never abort app initialisation
+        try {
+            this._applyURLHash();
+        } catch (e) {
+            console.warn('Could not apply share link parameters:', e);
+        }
+    }
+
+    /**
+     * Apply the URL hash to the form (see loadFromURL for the error guard).
+     */
+    _applyURLHash() {
         const hash = window.location.hash.slice(1);
         if (!hash) return;
 
@@ -2065,25 +2103,23 @@ class BirdingHotspotsApp {
         this.elements.latitude.value = lat;
         this.elements.longitude.value = lng;
 
-        // Set sort method if provided
-        const sort = params.get('sort');
-        if (sort) {
-            const sortRadio = document.querySelector(`[name="sortMethod"][value="${sort}"]`);
-            if (sortRadio) sortRadio.checked = true;
-        }
+        // Radio options are applied only when the value is on the allowlist and
+        // matches an existing radio, so nothing from the URL reaches a selector
+        const applyRadio = (radios, allowed, value) => {
+            if (!value || !allowed.includes(value)) return;
+            for (const radio of radios) {
+                if (radio.value === value) radio.checked = true;
+            }
+        };
+        applyRadio(this.elements.sortMethodRadios, SEARCH_OPTION_VALUES.sort, params.get('sort'));
+        applyRadio(this.elements.searchRangeRadios, SEARCH_OPTION_VALUES.range, params.get('range'));
+        applyRadio(this.elements.hotspotsCountRadios, SEARCH_OPTION_VALUES.count, params.get('count'));
 
-        // Set search range if provided
-        const range = params.get('range');
-        if (range) {
-            const rangeRadio = document.querySelector(`[name="searchRange"][value="${range}"]`);
-            if (rangeRadio) rangeRadio.checked = true;
-        }
-
-        // Set hotspot count if provided
-        const count = params.get('count');
-        if (count) {
-            const countRadio = document.querySelector(`[name="hotspotsCount"][value="${count}"]`);
-            if (countRadio) countRadio.checked = true;
+        // Planned date: past, malformed or empty values are ignored
+        const dateParam = params.get('date');
+        if (dateParam) {
+            const planCheck = validatePlanDate(dateParam);
+            if (planCheck.valid && planCheck.date) this.setPlanDate(planCheck.date);
         }
 
         // Auto-trigger search if API key is already saved
@@ -2139,6 +2175,10 @@ class BirdingHotspotsApp {
 
         const hotspotsCount = this._checkedValue(this.elements.hotspotsCountRadios);
         if (hotspotsCount) params.set('count', hotspotsCount);
+
+        // The date the displayed results were built for, not a later chip click
+        const resultsPlanDate = this.currentResults ? this.currentResults.planDate : this.planDate;
+        if (resultsPlanDate) params.set('date', resultsPlanDate);
 
         history.replaceState(null, '', `#${params.toString()}`);
     }
@@ -2416,6 +2456,9 @@ class BirdingHotspotsApp {
         this.searchCancelled = false;
         this.partialFailures = []; // Reset partial failures for new search
 
+        // A planned date can go stale (page left open past midnight)
+        this.syncPlanDateUI();
+
         // Create AbortController for cancellable requests
         this.abortController = new AbortController();
 
@@ -2529,7 +2572,7 @@ class BirdingHotspotsApp {
                 );
                 // Store full notable observations for rare bird alerts
                 this.notableObservations = notable;
-                notableSpecies = new Set(notable.map(o => o.speciesCode));
+                notableSpecies = buildNotableLocationKeys(notable);
             } catch (e) {
                 console.warn('Could not fetch notable species:', e);
                 this.partialFailures.push('notable species data');
@@ -2542,7 +2585,8 @@ class BirdingHotspotsApp {
 
             // Enrich hotspot data
             this.updateLoading('Loading hotspot details...', 30);
-            let enrichedHotspots = await this.enrichHotspots(hotspots, origin, notableSpecies);
+            const planDate = this.searchSubMode === 'species' ? null : this.planDate;
+            let enrichedHotspots = await this.enrichHotspots(hotspots, origin, notableSpecies, planDate);
 
             if (this.searchCancelled) {
                 this.isProcessing = false;
@@ -2566,6 +2610,7 @@ class BirdingHotspotsApp {
                 hotspots: sortedHotspots,
                 sortMethod,
                 searchRadiusKm: this.getSearchRange(),
+                planDate,
                 generatedDate: new Date().toLocaleDateString('en-US', {
                     year: 'numeric',
                     month: 'long',
@@ -2608,7 +2653,7 @@ class BirdingHotspotsApp {
     /**
      * Enrich hotspots with additional data (parallelized for speed)
      */
-    async enrichHotspots(hotspots, origin, notableSpecies) {
+    async enrichHotspots(hotspots, origin, notableSpecies, planDate = null) {
         this.updateLoading('Fetching hotspot observations...', 35);
 
         // Track failures for this enrichment
@@ -2618,32 +2663,36 @@ class BirdingHotspotsApp {
         let drivingFailures = 0;
         let weatherFailed = false;
 
-        // Fetch all observations in parallel
-        const observationsPromises = hotspots.map(hotspot =>
+        // Fetch observations and hotspot info with a bounded number of eBird
+        // requests in flight at once (two calls per hotspot would otherwise
+        // fire up to 2x the hotspot count simultaneously).
+        const observationTasks = hotspots.map(hotspot => () =>
             this.ebirdApi.getRecentObservations(hotspot.locId, CONFIG.DEFAULT_DAYS_BACK)
                 .catch(e => {
+                    if (e?.name === 'AbortError') throw e;
                     console.warn(`Could not fetch observations for ${hotspot.locId}:`, e);
                     observationFailures++;
                     return [];
                 })
         );
-
-        // Fetch hotspot info in parallel (for quality indicators)
-        const hotspotInfoPromises = hotspots.map(hotspot =>
+        const hotspotInfoTasks = hotspots.map(hotspot => () =>
             this.ebirdApi.getHotspotInfo(hotspot.locId)
                 .catch(e => {
+                    if (e?.name === 'AbortError') throw e;
                     console.warn(`Could not fetch hotspot info for ${hotspot.locId}:`, e);
                     hotspotInfoFailures++;
                     return null;
                 })
         );
 
-        // Wait for all observation and hotspot info requests
         this.updateLoading('Processing observations...', 50);
-        const [allObservations, allHotspotInfo] = await Promise.all([
-            Promise.all(observationsPromises),
-            Promise.all(hotspotInfoPromises)
-        ]);
+        const limitedResults = await runWithConcurrencyLimit(
+            [...observationTasks, ...hotspotInfoTasks],
+            CONFIG.EBIRD_MAX_CONCURRENT,
+            0
+        );
+        const allObservations = limitedResults.slice(0, hotspots.length);
+        const allHotspotInfo = limitedResults.slice(hotspots.length);
 
         // Fetch addresses with rate limiting to avoid 429 errors
         this.updateLoading('Fetching hotspot addresses...', 55);
@@ -2681,7 +2730,8 @@ class BirdingHotspotsApp {
                     const progress = 80 + (current / total) * 10; // 80% to 90%
                     this.updateLoading(`Fetching weather ${current}/${total}...`, progress);
                 },
-                this.abortController?.signal
+                this.abortController?.signal,
+                planDate
             );
         } catch (e) {
             console.warn('Could not fetch weather data:', e);
@@ -2814,6 +2864,8 @@ class BirdingHotspotsApp {
             });
             this.elements.hotspotCards.appendChild(fragment);
         }
+
+        this.syncMarkerLabelsWithCards(visibleHotspots);
     }
 
     /**
@@ -2863,7 +2915,7 @@ class BirdingHotspotsApp {
      * re-firing network calls (B1 optimization).
      */
     displayResults(data) {
-        const { origin, hotspots, sortMethod, generatedDate } = data;
+        const { origin, hotspots, sortMethod, generatedDate, planDate = null } = data;
 
         // Clear anything left from a previous mode (e.g. an itinerary panel)
         this.resetResultsView();
@@ -2873,6 +2925,9 @@ class BirdingHotspotsApp {
 
         // Switch to two-column layout
         this.elements.mainContent.classList.add('has-results');
+
+        // Restore Sort, Filters and Share/Export (a species search hides them)
+        this.setResultControlsVisible(true);
 
         // Ensure export PDF/GPX buttons are visible (may have been hidden in route mode)
         this.elements.exportPdfBtn.classList.remove('hidden');
@@ -2895,7 +2950,7 @@ class BirdingHotspotsApp {
         this.renderHighlightsStrip(hotspots);
 
         // Render weather summary
-        this.renderWeatherSummary(hotspots);
+        this.renderWeatherSummary(hotspots, planDate);
 
         // Initialize results map (expensive — only done once per search result)
         this.initResultsMap(origin, hotspots);
@@ -3134,9 +3189,18 @@ class BirdingHotspotsApp {
      * or a saved itinerary).
      * @param {boolean} visible
      */
-    setResultControlsVisible(visible) {
+    setResultControlsVisible(visible, { hideShare = false } = {}) {
         this.elements.sortControl.classList.toggle('hidden', !visible);
         this.elements.filtersAnchor.classList.toggle('hidden', !visible);
+        // Species results have nothing to export or share (those actions work
+        // on the last location search), so that mode hides the Share/Export menu
+        const hideShareMenu = !visible && hideShare;
+        if (this.elements.shareExportAnchor) {
+            this.elements.shareExportAnchor.classList.toggle('hidden', hideShareMenu);
+        }
+        if (hideShareMenu) {
+            this._closePopover(this.elements.shareExportToggle, this.elements.shareExportMenu);
+        }
         if (!visible) {
             this._closePopover(this.elements.filtersToggle, this.elements.filtersPanel);
             if (this.elements.badgeLegend) this.elements.badgeLegend.open = false;
@@ -3676,8 +3740,9 @@ class BirdingHotspotsApp {
     /**
      * Render weather summary in results header
      * @param {Array} hotspots - Array of hotspot data with weather
+     * @param {string|null} [planDate] - YYYY-MM-DD when the weather is a forecast for that day
      */
-    renderWeatherSummary(hotspots) {
+    renderWeatherSummary(hotspots, planDate = null) {
         const container = this.elements.weatherSummary;
         clearElement(container);
 
@@ -3689,7 +3754,11 @@ class BirdingHotspotsApp {
             return;
         }
 
-        const conditions = getOverallBirdingConditions(weatherData);
+        const forecastLabel = planDate ? formatForecastLabel(planDate) : null;
+        const conditions = getOverallBirdingConditions(
+            weatherData,
+            planDate ? forecastLabel.replace(/ forecast$/, '') : 'today'
+        );
 
         container.className = `weather-summary ${conditions.rating}`;
 
@@ -3701,7 +3770,7 @@ class BirdingHotspotsApp {
 
         const textSpan = document.createElement('span');
         textSpan.className = 'weather-summary-text';
-        textSpan.textContent = conditions.message;
+        textSpan.textContent = forecastLabel ? `${forecastLabel}: ${conditions.message}` : conditions.message;
 
         container.appendChild(iconSpan);
         container.appendChild(textSpan);
@@ -3714,7 +3783,8 @@ class BirdingHotspotsApp {
 
             let sunText = `Sunrise ${sunWeather.sunrise} \u00B7 Sunset ${sunWeather.sunset}`;
 
-            const goldenStatus = getGoldenHourStatus(sunWeather);
+            // "Golden hour now" only makes sense for current conditions
+            const goldenStatus = planDate ? null : getGoldenHourStatus(sunWeather);
             if (goldenStatus) {
                 sunText += ' \u00B7 Golden hour now!';
                 sunTimesSpan.classList.add('golden-active');
@@ -3722,6 +3792,20 @@ class BirdingHotspotsApp {
 
             sunTimesSpan.textContent = sunText;
             container.appendChild(sunTimesSpan);
+        }
+
+        if (planDate) {
+            const maxRain = Math.max(0, ...weatherData.map(w => w.precipProbabilityMax || 0));
+            if (maxRain >= 20) {
+                const rainNote = document.createElement('span');
+                rainNote.className = 'weather-sun-times';
+                rainNote.textContent = `Up to ${maxRain}% rain chance`;
+                container.appendChild(rainNote);
+            }
+            const note = document.createElement('span');
+            note.className = 'weather-sun-times';
+            note.textContent = 'Bird reports are from the last 30 days.';
+            container.appendChild(note);
         }
 
         container.classList.remove('hidden');
@@ -3795,6 +3879,14 @@ class BirdingHotspotsApp {
         const badge = document.createElement('div');
         badge.className = `weather-badge ${weather.condition}`;
 
+        // A planned-date forecast says so, rather than looking like "now"
+        if (weather.forecastDate) {
+            const forecastTag = document.createElement('div');
+            forecastTag.className = 'weather-forecast-label';
+            forecastTag.textContent = formatForecastLabel(weather.forecastDate);
+            badge.appendChild(forecastTag);
+        }
+
         // Main weather display
         const main = document.createElement('div');
         main.className = 'weather-main';
@@ -3858,6 +3950,14 @@ class BirdingHotspotsApp {
 
         details.appendChild(windDetail);
         details.appendChild(humidityDetail);
+
+        // Forecast only: peak rain chance in the morning window
+        if (weather.forecastDate && weather.precipProbabilityMax >= 20) {
+            const rainChance = document.createElement('span');
+            rainChance.className = 'weather-detail';
+            rainChance.textContent = `${weather.precipProbabilityMax}% rain chance`;
+            details.appendChild(rainChance);
+        }
 
         // Birding condition badge
         const birdingCondition = getBirdingConditionScore(weather);
@@ -3925,6 +4025,7 @@ class BirdingHotspotsApp {
         // Toggle location-specific sections (only visible for location search, not route)
         const showLocationOptions = type === 'location' && this.searchSubMode === 'hotspot';
         this.elements.sortOptionsSection.classList.toggle('hidden', !showLocationOptions);
+        this.elements.planDateSection.classList.toggle('hidden', !showLocationOptions);
 
         // Search range and hotspots count are for location search only
         this.elements.searchRangeSection.classList.toggle('hidden', type !== 'location');
@@ -3961,6 +4062,8 @@ class BirdingHotspotsApp {
         // Toggle sort options and hotspots count (only for hotspot mode)
         this.elements.sortOptionsSection.classList.toggle('hidden', mode === 'species');
         this.elements.hotspotsCountSection.classList.toggle('hidden', mode === 'species');
+        // Weather (and so the plan date) is not used by species search
+        this.elements.planDateSection.classList.toggle('hidden', mode === 'species');
 
         // Update mode tabs and generate button
         this._syncModeTabs();
@@ -3990,6 +4093,70 @@ class BirdingHotspotsApp {
     }
 
     /**
+     * Set the "Plan for" date. null/empty/today mean current conditions;
+     * dates past the forecast horizon are clamped; past or invalid dates are
+     * rejected with an inline message and leave the plan unchanged.
+     * @param {string|null} value - YYYY-MM-DD or null
+     * @returns {boolean} True if the value was accepted
+     */
+    setPlanDate(value) {
+        const result = validatePlanDate(value);
+        if (!result.valid) {
+            this._showPlanDateError(result.error);
+            this.syncPlanDateUI();
+            return false;
+        }
+        this.planDate = result.date;
+        this._showPlanDateError(result.clamped ? 'That date is past the forecast range, so the last available day was used.' : '');
+        this.syncPlanDateUI();
+        return true;
+    }
+
+    _showPlanDateError(message) {
+        const el = this.elements.planDateError;
+        if (!el) return;
+        el.textContent = message || '';
+        el.classList.toggle('hidden', !message);
+    }
+
+    /**
+     * Re-validate the stored plan date (it may have gone stale if the page
+     * stayed open past midnight) and reflect it in the chips, date picker,
+     * note and options summary.
+     */
+    syncPlanDateUI() {
+        const check = validatePlanDate(this.planDate);
+        if (!check.valid || check.date === null) this.planDate = null;
+
+        const input = this.elements.planDateInput;
+        if (input) {
+            const { min, max } = getPlanDateRange();
+            input.min = min;
+            input.max = max;
+            input.value = this.planDate || '';
+        }
+
+        const tomorrow = new Date();
+        tomorrow.setDate(tomorrow.getDate() + 1);
+        const tomorrowISO = toLocalISODate(tomorrow);
+        (this.elements.planDateChips || []).forEach(chip => {
+            const pressed = chip.dataset.plan === 'tomorrow'
+                ? this.planDate === tomorrowISO
+                : this.planDate === null;
+            chip.setAttribute('aria-pressed', String(pressed));
+        });
+
+        const note = this.elements.planDateNote;
+        if (note) {
+            if (this.planDate) {
+                note.textContent = `Weather will show the ${formatForecastLabel(this.planDate).toLowerCase()} for this date. Bird reports are always from the last 30 days.`;
+            }
+            note.classList.toggle('hidden', !this.planDate);
+        }
+        this.updateSearchOptionsSummary();
+    }
+
+    /**
      * One-line summary of the Advanced Options under the location input,
      * so a user sees "Within 10 mi · Top 10 · Most species" without opening
      * the panel.
@@ -4000,6 +4167,7 @@ class BirdingHotspotsApp {
         const rangeKm = parseInt(this._checkedValue(this.elements.searchRangeRadios, '16'), 10);
         // Whole miles, matching the radio labels (16 km reads as 10 mi, not 9.9)
         const parts = [`Within ${Math.round(rangeKm * 0.621371)} mi`];
+        if (this.planDate && this.searchSubMode !== 'species') parts.push(formatForecastLabel(this.planDate));
         if (this.searchSubMode !== 'species') {
             parts.push(`Top ${this._checkedValue(this.elements.hotspotsCountRadios, '10')}`);
             const sortLabels = { species: 'Most species', distance: 'Closest', driving: 'Shortest drive', recency: 'Freshest sightings' };
@@ -4631,6 +4799,15 @@ class BirdingHotspotsApp {
         this.showLoading('Searching for species...', 0);
         this.updateLoading('Searching for ' + this.selectedSpeciesData.commonName + '...', 10);
 
+        // The species client is created separately from this.ebirdApi (it also
+        // loads the taxonomy), so wire this search's abort signal into it for
+        // the duration of the search only. A stale aborted signal must not
+        // linger and break later taxonomy loads.
+        const controller = this.abortController;
+        const speciesClient = this.speciesSearch.ebirdApi;
+        const isStale = () => this.searchCancelled || !controller || controller.signal.aborted || this.abortController !== controller;
+        if (controller) speciesClient.setAbortSignal(controller.signal);
+
         try {
             const sightings = await this.speciesSearch.findSpeciesHotspots(
                 this.selectedSpeciesData.speciesCode,
@@ -4640,6 +4817,8 @@ class BirdingHotspotsApp {
                 CONFIG.DEFAULT_DAYS_BACK
             );
 
+            if (isStale()) return;
+
             this.updateLoading('Processing results...', 80);
 
             // Calculate distances
@@ -4647,15 +4826,44 @@ class BirdingHotspotsApp {
                 s.distance = calculateDistance(origin.lat, origin.lng, s.lat, s.lng);
             });
 
+            // Nothing in range: look up the nearest recent reports so the
+            // result is not a dead end
+            let nearestSightings = [];
+            if (sightings.length === 0) {
+                this.updateLoading('Looking for the nearest reports...', 90);
+                try {
+                    nearestSightings = await this.speciesSearch.findNearestSpeciesSightings(
+                        this.selectedSpeciesData.speciesCode,
+                        origin.lat,
+                        origin.lng,
+                        10,
+                        CONFIG.DEFAULT_DAYS_BACK
+                    );
+                } catch (e) {
+                    if (e?.name === 'AbortError') throw e;
+                    console.warn('Could not fetch nearest species sightings:', e);
+                }
+                if (isStale()) return;
+            }
+
             this.hideLoading();
 
             // Display species search results
-            this.displaySpeciesResults(this.selectedSpeciesData, sightings, origin);
+            this.displaySpeciesResults(this.selectedSpeciesData, sightings, origin, {
+                searchRangeKm: searchRange,
+                nearestSightings
+            });
 
         } catch (e) {
+            // A cancelled search is not an error: no toast, no error report
+            if (e?.name === 'AbortError') {
+                console.log('Species search cancelled by user');
+                return;
+            }
             this.hideLoading();
             this.showError(`Failed to search for species: ${e.message}`);
         } finally {
+            speciesClient.setAbortSignal(null);
             this.isProcessing = false;
         }
     }
@@ -4795,21 +5003,29 @@ class BirdingHotspotsApp {
             const routeCoords = routeData.geometry.coordinates;
             this.currentRouteCoords = routeCoords;
             const routeDistance = routeData.totalDistance;
-            const midLat = (startCoords.lat + endCoords.lat) / 2;
-            const midLng = (startCoords.lng + endCoords.lng) / 2;
-
-            // Fetch notable species in the route area for key bird highlighting
+            // Fetch notable species along the route for key bird highlighting.
+            // Query several points sampled along the actual route geometry
+            // (bounded call count) instead of one circle at the midpoint, so
+            // sightings near either end are not missed.
             this.updateLoading('Fetching notable species...', 25);
             let notableSpecies = new Set();
+            const obsSamplePoints = limitSamplePoints(buildRouteSamplePoints(
+                routeCoords, routeDistance,
+                CONFIG.ROUTE_SEARCH.OBS_MAX_SAMPLE_POINTS,
+                CONFIG.ROUTE_SEARCH.SAMPLE_INTERVAL_KM
+            ).points, CONFIG.ROUTE_SEARCH.OBS_MAX_SAMPLE_POINTS);
+            const obsRadius = CONFIG.ROUTE_SEARCH.HOTSPOT_RADIUS_KM;
             try {
-                const notable = await this.ebirdApi.getNotableObservationsNearby(
-                    midLat,
-                    midLng,
-                    Math.min(Math.max(routeDistance / 2 + 10, 20), 50),
-                    CONFIG.DEFAULT_DAYS_BACK
+                const notableResults = await runWithConcurrencyLimit(
+                    obsSamplePoints.map(p => () =>
+                        this.ebirdApi.getNotableObservationsNearby(p.lat, p.lng, obsRadius, CONFIG.DEFAULT_DAYS_BACK)
+                    ),
+                    CONFIG.EBIRD_MAX_CONCURRENT,
+                    0
                 );
-                notableSpecies = new Set(notable.map(o => o.speciesCode));
+                notableSpecies = buildNotableLocationKeys(dedupeObservations(notableResults));
             } catch (e) {
+                if (e?.name === 'AbortError') throw e;
                 console.warn('Could not fetch notable species for route:', e);
                 this.partialFailures.push('notable species data');
             }
@@ -4825,21 +5041,32 @@ class BirdingHotspotsApp {
 
             // Find which hotspots have a recent target-species sighting so they
             // can be prioritized before the enrichment cap drops low-traffic
-            // hotspots. Capped to the first 10 target species to bound API calls.
+            // hotspots. Capped to the first 10 target species, and the number of
+            // sample points per species shrinks so total calls stay bounded.
             const targetLocIds = new Set();
             if (this.routeTargetSpeciesCodes.length > 0) {
                 this.updateLoading('Checking target species locations...', 28);
-                const targetDist = Math.min(Math.max(routeDistance / 2 + 10, 20), 50);
-                const targetResults = await Promise.all(
-                    this.routeTargetSpeciesCodes.slice(0, 10).map(code =>
-                        this.ebirdApi.getRecentSpeciesObservations(code, midLat, midLng, targetDist, CONFIG.DEFAULT_DAYS_BACK)
+                const targetCodes = this.routeTargetSpeciesCodes.slice(0, 10);
+                const pointsPerSpecies = Math.max(2, Math.min(
+                    CONFIG.ROUTE_SEARCH.OBS_MAX_SAMPLE_POINTS,
+                    Math.floor(CONFIG.ROUTE_SEARCH.TARGET_MAX_CALLS / targetCodes.length)
+                ));
+                const targetPoints = limitSamplePoints(buildRouteSamplePoints(
+                    routeCoords, routeDistance, pointsPerSpecies,
+                    CONFIG.ROUTE_SEARCH.SAMPLE_INTERVAL_KM
+                ).points, pointsPerSpecies);
+                const targetTasks = targetCodes.flatMap(code =>
+                    targetPoints.map(p => () =>
+                        this.ebirdApi.getRecentSpeciesObservations(code, p.lat, p.lng, obsRadius, CONFIG.DEFAULT_DAYS_BACK)
                             .catch(e => {
+                                if (e?.name === 'AbortError') throw e;
                                 console.warn(`Could not fetch locations for target species ${code}:`, e);
                                 return [];
                             })
                     )
                 );
-                targetResults.flat().forEach(o => targetLocIds.add(o.locId));
+                const targetResults = await runWithConcurrencyLimit(targetTasks, CONFIG.EBIRD_MAX_CONCURRENT, 0);
+                dedupeObservations(targetResults).forEach(o => targetLocIds.add(o.locId));
             }
 
             this.updateLoading('Searching along route...', 30);
@@ -4876,7 +5103,7 @@ class BirdingHotspotsApp {
             this.updateLoading(`Loading details for ${hotspots.length} hotspots...`, 40);
 
             // Enrich hotspots with species data (in parallel for speed)
-            const enrichmentResults = await Promise.all(hotspots.map(async hotspot => {
+            const enrichmentResults = await runWithConcurrencyLimit(hotspots.map(hotspot => async () => {
                 try {
                     const observations = await this.ebirdApi.getRecentObservations(
                         hotspot.locId,
@@ -4897,10 +5124,11 @@ class BirdingHotspotsApp {
                         recentObservations: Array.isArray(observations) ? observations : []
                     };
                 } catch (e) {
+                    if (e?.name === 'AbortError') throw e;
                     console.warn(`Failed to get details for hotspot ${hotspot.locId}:`, e);
                     return null;
                 }
-            }));
+            }), CONFIG.EBIRD_MAX_CONCURRENT, 0);
 
             if (this.searchCancelled) {
                 this.isProcessing = false;
@@ -4965,6 +5193,10 @@ class BirdingHotspotsApp {
 
         } catch (error) {
             this.hideLoading();
+            if (error.name === 'AbortError') {
+                console.log('Route search cancelled by user');
+                return;
+            }
             this.showError(`Failed to find hotspots: ${error.message}`);
         } finally {
             this.isProcessing = false;
@@ -5921,17 +6153,21 @@ class BirdingHotspotsApp {
      * @param {Object} species - Selected species data
      * @param {Array} sightings - Array of sighting locations
      * @param {Object} origin - Search origin
+     * @param {{searchRangeKm?: number, nearestSightings?: Array}} [options] - When
+     *   `sightings` is empty, `nearestSightings` are out-of-range reports shown instead
      */
-    displaySpeciesResults(species, sightings, origin) {
+    displaySpeciesResults(species, sightings, origin, { searchRangeKm = null, nearestSightings = [] } = {}) {
         // Clear previous results, including any itinerary panel from another mode
         this.resetResultsView();
 
         // Update results header
-        this.setResultsTitle(`${species.comName || 'Species'} nearby`, `${sightings.length} locations with recent sightings`);
+        const showNearest = sightings.length === 0 && nearestSightings.length > 0;
+        this.setResultsTitle(`${species.commonName || 'Species'} nearby`,
+            showNearest ? 'No sightings in range' : `${sightings.length} locations with recent sightings`);
 
-        // Hide sort buttons and post-search filters for species search
-        // (currentResults.hotspots isn't populated in this mode)
-        this.setResultControlsVisible(false);
+        // Hide sort buttons, post-search filters and Share/Export for species
+        // search (currentResults.hotspots isn't populated in this mode)
+        this.setResultControlsVisible(false, { hideShare: true });
 
         // Species search doesn't populate currentResults.hotspots; hide the generic panel
         this.updateGenericItineraryButtonVisibility();
@@ -5951,7 +6187,14 @@ class BirdingHotspotsApp {
         h3.textContent = `${species.commonName} Sightings`;
 
         const p = document.createElement('p');
-        p.textContent = sightings.length > 0 ? 'Recent sightings near your location' : 'No recent sightings found in this area';
+        if (sightings.length > 0) {
+            p.textContent = 'Recent sightings near your location';
+        } else if (showNearest) {
+            const rangeText = searchRangeKm ? ` within ${formatDistance(searchRangeKm)}` : ' in your search range';
+            p.textContent = `None${rangeText}. Nearest recent reports:`;
+        } else {
+            p.textContent = 'No recent sightings found in this area';
+        }
 
         titleDiv.appendChild(h3);
         titleDiv.appendChild(p);
@@ -5960,7 +6203,12 @@ class BirdingHotspotsApp {
 
         this.elements.hotspotCards.appendChild(resultsHeader);
 
-        if (sightings.length === 0) {
+        if (showNearest) {
+            nearestSightings.forEach((sighting, index) => {
+                const card = this.createSpeciesSightingCard(sighting, index + 1, origin, { straightLine: true });
+                this.elements.hotspotCards.appendChild(card);
+            });
+        } else if (sightings.length === 0) {
             const noResults = document.createElement('div');
             noResults.className = 'species-no-results';
 
@@ -5987,7 +6235,7 @@ class BirdingHotspotsApp {
         }
 
         // Initialize map with sighting locations
-        this.initResultsMap(origin, sightings.map(s => ({
+        this.initResultsMap(origin, (showNearest ? nearestSightings : sightings).map(s => ({
             lat: s.lat,
             lng: s.lng,
             name: s.name,
@@ -6004,13 +6252,17 @@ class BirdingHotspotsApp {
      * @param {Object} sighting - Sighting data
      * @param {number} rank - Ranking number
      * @param {Object} origin - Search origin
+     * @param {{straightLine?: boolean}} [options] - straightLine labels the distance
+     *   as a straight-line figure (used for out-of-range nearest reports)
      * @returns {HTMLElement}
      */
-    createSpeciesSightingCard(sighting, rank, origin) {
+    createSpeciesSightingCard(sighting, rank, origin, { straightLine = false } = {}) {
         const card = document.createElement('div');
         card.className = 'species-sighting-card';
 
-        const distanceText = formatDistance(sighting.distance);
+        const distanceText = straightLine
+            ? `${formatDistance(sighting.distance)} away (straight-line)`
+            : formatDistance(sighting.distance);
         const directionsUrl = getGoogleMapsDirectionsUrl(origin.lat, origin.lng, sighting.lat, sighting.lng);
         const ebirdUrl = sighting.locId.startsWith('L')
             ? getEbirdHotspotUrl(sighting.locId)
@@ -6043,6 +6295,13 @@ class BirdingHotspotsApp {
         countSpan.appendChild(document.createTextNode(` ${sighting.observationCount} sighting${sighting.observationCount !== 1 ? 's' : ''}`));
 
         metaDiv.appendChild(distanceSpan);
+        // Far-away reports get a text badge (100 miles = 160.934 km)
+        if (straightLine && sighting.distance > 160.934) {
+            const farBadge = document.createElement('span');
+            farBadge.className = 'far-away-badge';
+            farBadge.textContent = 'Far away';
+            metaDiv.appendChild(farBadge);
+        }
         metaDiv.appendChild(countSpan);
         infoDiv.appendChild(locationH4);
         infoDiv.appendChild(metaDiv);
@@ -6326,10 +6585,13 @@ class BirdingHotspotsApp {
         detailsBody.className = 'hotspot-details-body hidden';
         detailsBody.id = `hotspotDetails-${hotspot.locId}`;
         detailsToggle.setAttribute('aria-controls', detailsBody.id);
+        const checklistsSection = this.createRecentChecklistsSection(hotspot.locId);
         detailsToggle.addEventListener('click', () => {
             const expanded = detailsToggle.getAttribute('aria-expanded') === 'true';
             detailsToggle.setAttribute('aria-expanded', String(!expanded));
             detailsBody.classList.toggle('hidden', expanded);
+            // Recent checklists are fetched lazily, the first time Details opens
+            if (!expanded) checklistsSection.load();
         });
 
         let address = null;
@@ -6557,6 +6819,7 @@ class BirdingHotspotsApp {
         if (weatherBadge) detailsBody.appendChild(weatherBadge);
         if (address) detailsBody.appendChild(address);
         detailsBody.appendChild(speciesSection);
+        detailsBody.appendChild(checklistsSection.element);
         if (seasonalInsights) detailsBody.appendChild(seasonalInsights);
 
         // Assemble card
@@ -6567,6 +6830,150 @@ class BirdingHotspotsApp {
         card.appendChild(detailsBody);
 
         return card;
+    }
+
+    /**
+     * Load a hotspot's recent checklists, caching per locId (10 minute TTL) and
+     * sharing one request between callers while it is in flight. A failed
+     * request is not cached, so Retry fetches again.
+     * @param {string} locId
+     * @returns {Promise<Array>}
+     */
+    fetchHotspotChecklists(locId) {
+        if (!this._hotspotChecklistCache) this._hotspotChecklistCache = new Map();
+        const cached = this._hotspotChecklistCache.get(locId);
+        if (cached && (cached.pending || Date.now() - cached.at < 10 * 60 * 1000)) {
+            return cached.promise;
+        }
+        if (!this.ebirdApi) return Promise.reject(new Error('No eBird connection'));
+
+        const entry = { at: Date.now(), pending: true, promise: null };
+        entry.promise = this.ebirdApi.getHotspotRecentChecklists(locId, 5).then(
+            (list) => {
+                entry.pending = false;
+                entry.at = Date.now();
+                return list;
+            },
+            (error) => {
+                this._hotspotChecklistCache.delete(locId);
+                throw error;
+            }
+        );
+        this._hotspotChecklistCache.set(locId, entry);
+        return entry.promise;
+    }
+
+    /**
+     * Build the "Recent checklists here" block for a hotspot card's Details.
+     * Nothing is fetched until load() is called (first expansion).
+     * @param {string} locId
+     * @returns {{element: HTMLElement, load: Function}}
+     */
+    createRecentChecklistsSection(locId) {
+        const element = document.createElement('div');
+        element.className = 'hotspot-checklists';
+
+        const title = document.createElement('h4');
+        title.className = 'hotspot-checklists-title';
+        title.textContent = 'Recent checklists here';
+        element.appendChild(title);
+
+        // Polite live region: announces loading, results and failures
+        const body = document.createElement('div');
+        body.className = 'hotspot-checklists-body';
+        body.setAttribute('aria-live', 'polite');
+        element.appendChild(body);
+
+        let started = false;
+
+        const showMessage = (text) => {
+            clearElement(body);
+            const p = document.createElement('p');
+            p.className = 'help-text';
+            p.textContent = text;
+            body.appendChild(p);
+            return p;
+        };
+
+        const render = (checklists, focusResult = false) => {
+            clearElement(body);
+            if (!checklists.length) {
+                const empty = showMessage('No recent checklists');
+                if (focusResult) { empty.tabIndex = -1; empty.focus(); }
+                return;
+            }
+            const list = document.createElement('ul');
+            list.className = 'hotspot-checklists-list';
+            checklists.slice(0, 5).forEach(cl => {
+                const safeSubId = String(cl.subId || '').replace(/[^a-zA-Z0-9]/g, '');
+                if (!safeSubId) return;
+                const item = document.createElement('li');
+
+                const dateEl = document.createElement('span');
+                dateEl.className = 'hotspot-checklist-date';
+                const when = new Date(cl.isoObsDate || cl.obsDt);
+                dateEl.textContent = Number.isNaN(when.getTime())
+                    ? String(cl.obsDt || 'Date unknown')
+                    : when.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' });
+                item.appendChild(dateEl);
+
+                if (Number.isFinite(cl.numSpecies)) {
+                    const countEl = document.createElement('span');
+                    countEl.className = 'observer-count';
+                    countEl.textContent = `${cl.numSpecies} sp.`;
+                    item.appendChild(countEl);
+                }
+
+                const link = document.createElement('a');
+                link.href = `https://ebird.org/checklist/${safeSubId}`;
+                link.target = '_blank';
+                link.rel = 'noopener noreferrer';
+                link.className = 'checklist-link';
+                link.textContent = 'View';
+                link.setAttribute('aria-label', `View checklist from ${dateEl.textContent} on eBird`);
+                item.appendChild(link);
+
+                list.appendChild(item);
+            });
+            if (!list.childElementCount) {
+                const empty = showMessage('No recent checklists');
+                if (focusResult) { empty.tabIndex = -1; empty.focus(); }
+                return;
+            }
+            body.appendChild(list);
+            if (focusResult) { list.tabIndex = -1; list.focus(); }
+        };
+
+        const run = (fromRetry = false) => {
+            showMessage('Loading recent checklists…');
+            this.fetchHotspotChecklists(locId).then(list => render(list, fromRetry)).catch(() => {
+                started = false;
+                clearElement(body);
+                const p = document.createElement('p');
+                p.className = 'help-text';
+                p.textContent = 'Could not load recent checklists. ';
+                const retry = document.createElement('button');
+                retry.type = 'button';
+                retry.className = 'btn btn-secondary btn-small hotspot-checklists-retry';
+                retry.textContent = 'Retry';
+                retry.addEventListener('click', () => {
+                    started = true;
+                    run(true);
+                });
+                body.appendChild(p);
+                body.appendChild(retry);
+                if (fromRetry) retry.focus();
+            });
+        };
+
+        return {
+            element,
+            load: () => {
+                if (started) return;
+                started = true;
+                run();
+            }
+        };
     }
 
     /**
@@ -7643,18 +8050,12 @@ class BirdingHotspotsApp {
 
         // Add hotspot markers (numbered, orange)
         hotspots.forEach((hotspot, index) => {
-            const number = index + 1;
-            const hotspotIcon = L.divIcon({
-                className: 'hotspot-marker',
-                html: `${number}`,
-                iconSize: [28, 28],
-                iconAnchor: [14, 14]
-            });
-
-            const marker = L.marker([hotspot.lat, hotspot.lng], { icon: hotspotIcon })
+            const marker = L.marker([hotspot.lat, hotspot.lng], { icon: this._createHotspotMarkerIcon(index + 1) })
                 .bindPopup(`<strong>${sanitizeHTML(hotspot.name)}</strong><br>${sanitizeHTML(String(hotspot.speciesCount))} species`)
                 .on('click', () => this.scrollToHotspotCardByLocId(hotspot.locId));
 
+            // Remembered so labels can follow the card numbers after sort/filter
+            marker.locId = hotspot.locId;
             marker.addTo(this.resultsMapInstance);
             this.resultsMarkers.push(marker);
         });
@@ -7668,6 +8069,41 @@ class BirdingHotspotsApp {
                 maxZoom: 12  // Prevent zooming in too far
             });
         }, 100);
+    }
+
+    /**
+     * Build the numbered orange marker icon used for location-mode hotspots.
+     * @param {number} number - 1-based number shown on the marker
+     * @returns {L.DivIcon}
+     */
+    _createHotspotMarkerIcon(number) {
+        return L.divIcon({
+            className: 'hotspot-marker',
+            html: `${number}`,
+            iconSize: [28, 28],
+            iconAnchor: [14, 14]
+        });
+    }
+
+    /**
+     * Keep map marker numbers in step with the visible card numbers after a
+     * sort or filter change. Cards are renumbered 1..n over the visible list;
+     * markers for hotspots hidden by a filter are taken off the map.
+     * @param {Array} visibleHotspots - Hotspots in displayed order
+     */
+    syncMarkerLabelsWithCards(visibleHotspots) {
+        if (!this.resultsMapInstance || !this.resultsMarkers.length) return;
+        const numberByLocId = new Map(visibleHotspots.map((h, i) => [h.locId, i + 1]));
+        for (const marker of this.resultsMarkers) {
+            if (!marker.locId) continue; // itinerary/species markers keep their own labels
+            const number = numberByLocId.get(marker.locId);
+            if (number === undefined) {
+                if (this.resultsMapInstance.hasLayer(marker)) this.resultsMapInstance.removeLayer(marker);
+            } else {
+                marker.setIcon(this._createHotspotMarkerIcon(number));
+                if (!this.resultsMapInstance.hasLayer(marker)) marker.addTo(this.resultsMapInstance);
+            }
+        }
     }
 
     /**
@@ -7745,6 +8181,12 @@ class BirdingHotspotsApp {
             el.classList.add('hidden');
             clearElement(el);
         }
+
+        // Regional activity belongs to the previous result: hide it and drop
+        // any in-flight fetch so it cannot reappear under the new view
+        this._regionalActivityToken = (this._regionalActivityToken || 0) + 1;
+        if (this.elements.regionalActivityPanel) this.elements.regionalActivityPanel.classList.add('hidden');
+        if (this.elements.regionalActivityContent) clearElement(this.elements.regionalActivityContent);
 
         // Itinerary panels and the route line drawn on the map
         if (this.itineraryRouteLine && this.resultsMapInstance) {
@@ -8115,6 +8557,11 @@ class BirdingHotspotsApp {
         const content = this.elements.regionalActivityContent;
         if (!panel || !content || !this.ebirdApi) return;
 
+        // Newer searches (or a view reset) supersede this request; check the
+        // token after each await so a stale response never renders
+        const token = this._regionalActivityToken = (this._regionalActivityToken || 0) + 1;
+        const isStale = () => token !== this._regionalActivityToken;
+
         // Show the panel with a loading state
         panel.classList.remove('hidden');
         content.innerHTML = '';
@@ -8130,6 +8577,7 @@ class BirdingHotspotsApp {
             // (rare) species happen to have been reported nearby, unlike deriving it
             // from this.notableObservations, which is empty most of the time.
             const originAddress = await reverseGeocode(lat, lng, this.abortController?.signal);
+            if (isStale()) return;
             const regionCode = this.extractRegionCode(originAddress.raw);
 
             if (!regionCode) {
@@ -8144,10 +8592,12 @@ class BirdingHotspotsApp {
             const [recentChecklistsResult] = await Promise.allSettled([
                 this.ebirdApi.getRecentChecklists(regionCode)
             ]);
+            if (isStale()) return;
 
             content.innerHTML = '';
             this.renderRegionalActivity(content, recentChecklistsResult, regionCode);
         } catch (err) {
+            if (isStale()) return;
             content.innerHTML = '';
             const msg = document.createElement('p');
             msg.className = 'help-text';

@@ -163,3 +163,62 @@ export function validateFavoriteName(name) {
         name: trimmed
     };
 }
+
+/**
+ * Open-Meteo's forecast horizon: today plus 15 more days.
+ */
+export const PLAN_DATE_MAX_DAYS_AHEAD = 15;
+
+/**
+ * Format a Date as YYYY-MM-DD using its local calendar fields.
+ * @param {Date} date
+ * @returns {string}
+ */
+export function toLocalISODate(date) {
+    const y = date.getFullYear();
+    const m = String(date.getMonth() + 1).padStart(2, '0');
+    const d = String(date.getDate()).padStart(2, '0');
+    return `${y}-${m}-${d}`;
+}
+
+/**
+ * Selectable range for the "Plan for" date: today through today + 15 days.
+ * @param {Date} [now]
+ * @returns {{min: string, max: string}} YYYY-MM-DD strings
+ */
+export function getPlanDateRange(now = new Date()) {
+    const max = new Date(now.getFullYear(), now.getMonth(), now.getDate() + PLAN_DATE_MAX_DAYS_AHEAD);
+    return { min: toLocalISODate(now), max: toLocalISODate(max) };
+}
+
+/**
+ * Validate a "Plan for" date. Empty or today means "current conditions"
+ * (date: null). Past or malformed dates are invalid; dates beyond the
+ * forecast horizon are clamped to the last supported day.
+ * @param {string|null|undefined} value - YYYY-MM-DD
+ * @param {Date} [now]
+ * @returns {{valid: boolean, date: string|null, clamped?: boolean, error?: string}}
+ */
+export function validatePlanDate(value, now = new Date()) {
+    if (value === null || value === undefined || String(value).trim() === '') {
+        return { valid: true, date: null };
+    }
+
+    const text = String(value).trim();
+    const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(text);
+    if (!match) return { valid: false, date: null, error: 'Enter a valid date.' };
+
+    const [, y, m, d] = match.map(Number);
+    const parsed = new Date(y, m - 1, d);
+    if (parsed.getFullYear() !== y || parsed.getMonth() !== m - 1 || parsed.getDate() !== d) {
+        return { valid: false, date: null, error: 'Enter a valid date.' };
+    }
+
+    const { min, max } = getPlanDateRange(now);
+    if (text < min) {
+        return { valid: false, date: null, error: 'Pick today or a later date.' };
+    }
+    if (text === min) return { valid: true, date: null };
+    if (text > max) return { valid: true, date: max, clamped: true };
+    return { valid: true, date: text };
+}

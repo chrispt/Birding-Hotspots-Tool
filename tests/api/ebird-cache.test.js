@@ -123,3 +123,34 @@ export async function testAbortSignalPreventsRetryAfterAbort() {
         assert(e.name === 'AbortError', `Expected AbortError, got ${e.name}`);
     }
 }
+
+export async function testGetHotspotRecentChecklistsRequestsLocIdWithMaxResults() {
+    let requestedUrl = null;
+    installFetchMock(async (url) => {
+        requestedUrl = new URL(String(url));
+        return { ok: true, json: async () => [{ subId: 'S1', numSpecies: 12 }] };
+    });
+
+    const api = new EBirdAPI('testkey');
+    const result = await api.getHotspotRecentChecklists('L12345');
+
+    assert(requestedUrl.pathname.endsWith('/product/lists/L12345'), `Unexpected path: ${requestedUrl.pathname}`);
+    assert(requestedUrl.searchParams.get('maxResults') === '5', 'Expected maxResults=5 by default');
+    assert(result.length === 1 && result[0].subId === 'S1', 'Expected the checklists back');
+}
+
+export async function testGetHotspotRecentChecklistsThrowsOnFailureAndReturnsEmptyArray() {
+    installFetchMock(async () => ({ ok: false, status: 500, statusText: 'Server Error' }));
+    const api = new EBirdAPI('testkey');
+    let threw = false;
+    try {
+        await api.getHotspotRecentChecklists('L1');
+    } catch (e) {
+        threw = true;
+    }
+    assert(threw, 'A failed request must throw so the UI can offer Retry');
+
+    installFetchMock(async () => ({ ok: true, json: async () => null }));
+    const empty = await new EBirdAPI('testkey').getHotspotRecentChecklists('L1');
+    assert(Array.isArray(empty) && empty.length === 0, 'An empty response is an empty array, not an error');
+}

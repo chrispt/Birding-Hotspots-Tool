@@ -4,6 +4,7 @@
  */
 
 import { CONFIG } from '../utils/constants.js';
+import { isNetworkError } from '../utils/network.js';
 
 const OSRM_BASE_URL = CONFIG.OSRM.BASE_URL;
 const OSRM_TABLE_URL = CONFIG.OSRM.TABLE_URL;
@@ -227,8 +228,8 @@ export async function getOptimizedTrip(waypoints, options = {}, retries = 3) {
             console.warn('OSRM Trip API error:', error.message);
             // Only retry actual network failures - a malformed/unparseable
             // response body won't be fixed by trying again.
-            const isNetworkError = error.message.includes('fetch') || error.message.includes('network');
-            if (isNetworkError && attempt < retries - 1) {
+            const networkFailure = isNetworkError(error);
+            if (networkFailure && attempt < retries - 1) {
                 const delay = Math.pow(2, attempt) * 1000;
                 await new Promise(resolve => setTimeout(resolve, delay));
                 continue;
@@ -298,8 +299,8 @@ export async function getRouteThrough(waypoints, retries = 3) {
             console.warn('Routing API error:', error.message);
             // Only retry actual network failures - a malformed/unparseable
             // response body won't be fixed by trying again.
-            const isNetworkError = error.message.includes('fetch') || error.message.includes('network');
-            if (isNetworkError && attempt < retries - 1) {
+            const networkFailure = isNetworkError(error);
+            if (networkFailure && attempt < retries - 1) {
                 const delay = Math.pow(2, attempt) * 1000;
                 await new Promise(resolve => setTimeout(resolve, delay));
                 continue;

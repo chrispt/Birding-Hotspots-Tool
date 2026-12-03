@@ -3,7 +3,7 @@ import path from 'node:path';
 import vm from 'node:vm';
 import { fileURLToPath } from 'node:url';
 import { assert } from '../run-tests.js';
-import { validateAddress } from '../../js/utils/validators.js';
+import { validateAddress, validatePlanDate, getPlanDateRange, toLocalISODate } from '../../js/utils/validators.js';
 
 const testDir = path.dirname(fileURLToPath(import.meta.url));
 const appSource = fs.readFileSync(path.resolve(testDir, '../../js/app.js'), 'utf8')
@@ -45,6 +45,10 @@ const context = vm.createContext({
     storage: { setApiKey() {} },
     validateApiKey: () => ({ valid: true, apiKey: 'test-key' }),
     validateAddress,
+    validatePlanDate,
+    getPlanDateRange,
+    toLocalISODate,
+    formatForecastLabel: () => 'Forecast',
     clearElement: () => {},
     EBirdAPI: FakeEBirdAPI,
     geocodeAddress: (...args) => dependencies.geocodeAddress(...args),

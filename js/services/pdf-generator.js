@@ -20,6 +20,18 @@ const PDF_COLORS = {
 };
 
 /**
+ * Format a YYYY-MM-DD plan date for the report header, e.g. "Saturday, September 12, 2026".
+ * @param {string} dateISO
+ * @returns {string}
+ */
+function formatPlanDate(dateISO) {
+    const [y, m, d] = String(dateISO).split('-').map(Number);
+    const date = new Date(y, m - 1, d);
+    if (Number.isNaN(date.getTime())) return String(dateISO);
+    return date.toLocaleDateString('en-US', { weekday: 'long', year: 'numeric', month: 'long', day: 'numeric' });
+}
+
+/**
  * Format a one-line weather summary for a hotspot/stop, or null if no
  * weather data was fetched for it.
  * @param {Object|null} weather - Weather data object
@@ -139,6 +151,7 @@ export async function generatePDFReport(data, onProgress = () => {}) {
         sortMethod,
         generatedDate,
         searchRadiusKm = CONFIG.DEFAULT_SEARCH_RADIUS,
+        planDate = null,
         useFahrenheit = true
     } = data;
 
@@ -182,6 +195,10 @@ export async function generatePDFReport(data, onProgress = () => {}) {
     doc.setTextColor(...textSecondary);
     doc.text(`Generated: ${generatedDate}`, margin, yPos);
     yPos += 5;
+    if (planDate) {
+        doc.text(`Planned for: ${formatPlanDate(planDate)} (morning forecast; bird reports are from the last 30 days)`, margin, yPos);
+        yPos += 5;
+    }
     doc.text(`Starting Location: ${origin.address || `${origin.lat.toFixed(4)}, ${origin.lng.toFixed(4)}`}`, margin, yPos);
     yPos += 5;
     const sortLabels = { species: 'Most Species', distance: 'Closest Distance', driving: 'Shortest Drive', recency: 'Freshest Sightings' };

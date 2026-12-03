@@ -194,3 +194,35 @@ export async function testReviveSavedItineraryUsesStoredSummaryAndLegs() {
     assert(it.isRoundTrip === false, 'Stored isRoundTrip wins');
     assert(it.origin.address === 'Hotel', 'Stored origin wins');
 }
+
+export async function testBuildItineraryFallbackRoundTripIncludesReturnLeg() {
+    // Optimizer (trip endpoint) fails; plain route endpoint succeeds.
+    const requestedUrls = [];
+    global.fetch = async (url) => {
+        requestedUrls.push(String(url));
+        if (String(url).includes('/trip/')) {
+            return { ok: true, json: async () => ({ code: 'NoRoute' }) };
+        }
+        return {
+            ok: true,
+            json: async () => ({
+                code: 'Ok',
+                routes: [{
+                    distance: 20000,
+                    duration: 1200,
+                    legs: [{ distance: 10000, duration: 600 }, { distance: 10000, duration: 600 }],
+                    geometry: { type: 'LineString', coordinates: [[0, 0], [1, 1], [0, 0]] }
+                }]
+            })
+        };
+    };
+    const { start, end, hotspots } = roundTripArgs();
+
+    const itinerary = await buildItinerary(start, end, hotspots, { maxStops: 5, startTime: '09:00' });
+    const routeUrl = requestedUrls.find(u => u.includes('/route/'));
+
+    assert(itinerary.isRoundTrip === true, 'Expected round trip');
+    assert(routeUrl && routeUrl.includes('0,0;1,1;0,0'), `Fallback route should return to start, got ${routeUrl}`);
+    assert(itinerary.stops.length === 3, `Expected start, hotspot, end stops, got ${itinerary.stops.length}`);
+    assert(itinerary.stops[2].type === 'end', 'Last stop should be the return point');
+}

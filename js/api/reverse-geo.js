@@ -159,7 +159,7 @@ export async function reverseGeocode(lat, lng, signal) {
  * @param {number} minIntervalMs - Minimum delay between starting tasks
  * @returns {Promise<Array>} Resolved task results in the same order
  */
-async function runWithConcurrencyLimit(tasks, maxConcurrent, minIntervalMs) {
+export async function runWithConcurrencyLimit(tasks, maxConcurrent, minIntervalMs) {
     if (!Array.isArray(tasks) || tasks.length === 0) {
         return [];
     }

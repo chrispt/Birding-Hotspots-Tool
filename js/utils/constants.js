@@ -30,6 +30,7 @@ export const CONFIG = {
     // Search parameters
     DEFAULT_SEARCH_RADIUS: 50,  // km (max for eBird)
     DEFAULT_DAYS_BACK: 30,
+    EBIRD_MAX_CONCURRENT: 6, // cap on simultaneous per-hotspot eBird requests
 
     // Species confidence tiers - a recency-based proxy for "how likely am I to
     // see this species here", derived from the recent-observations window above.
@@ -55,6 +56,8 @@ export const CONFIG = {
         HOTSPOT_RADIUS_KM: 50,        // eBird /ref/hotspot/geo hard cap
         SAMPLE_INTERVAL_KM: 70,       // target spacing between search circles along the route
         MAX_SAMPLE_POINTS: 8,        // cap on eBird geo-search calls for a real "Plan Route" search
+        OBS_MAX_SAMPLE_POINTS: 5,    // cap on sample points for notable/target-species queries
+        TARGET_MAX_CALLS: 20,        // total budget of target-species geo calls per route search
         PREVIEW_MAX_SAMPLE_POINTS: 4, // lighter cap for the auto-firing route preview
         MAX_ENRICHMENT_HOTSPOTS: 25, // hotspots enriched with species data and shown for selection
         PREVIEW_MAX_HOTSPOTS: 15,    // preview map marker cap

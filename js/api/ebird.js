@@ -2,6 +2,7 @@
  * eBird API client module
  */
 import { CONFIG, ErrorTypes, ErrorMessages } from '../utils/constants.js';
+import { isNetworkError } from '../utils/network.js';
 
 /**
  * eBird API client class
@@ -110,7 +111,7 @@ export class EBirdAPI {
                     throw error;
                 }
 
-                if (error.message.includes('fetch') || error.message.includes('network')) {
+                if (isNetworkError(error)) {
                     // Network error - retry with backoff
                     if (attempt < retries - 1) {
                         const delay = Math.pow(2, attempt) * 1000;
@@ -317,6 +318,21 @@ export class EBirdAPI {
     }
 
     /**
+     * Get the most recent checklists submitted at one hotspot. Unlike
+     * getRecentChecklists, failures are thrown so callers can tell an empty
+     * result from a failed request and offer a retry.
+     * @param {string} locId - eBird location ID (e.g., L123456)
+     * @param {number} maxResults - Maximum number of checklists (default 5)
+     * @returns {Promise<Array>} Array of checklist objects (newest first)
+     */
+    async getHotspotRecentChecklists(locId, maxResults = 5) {
+        const data = await this.fetchWithAuth(`/product/lists/${encodeURIComponent(locId)}`, {
+            maxResults
+        });
+        return Array.isArray(data) ? data : [];
+    }
+
+    /**
      * Get top observers in a region for a specific date
      * @param {string} regionCode - eBird region code (e.g., 'US-FL')
      * @param {Date} date - Date to get top observers for (default: today)
@@ -362,9 +378,25 @@ export function getConfidenceTier(obsDt, referenceDate = new Date()) {
 }
 
 /**
+ * Build the lookup used to flag notable sightings per location. Keys are
+ * `locId|speciesCode`, so a species reported as notable at one location does
+ * not mark every other hotspot that merely has the same species.
+ * @param {Array} notableObservations - Records from the eBird notable endpoint
+ * @returns {Set<string>} Set of `locId|speciesCode` keys
+ */
+export function buildNotableLocationKeys(notableObservations) {
+    const keys = new Set();
+    for (const o of notableObservations || []) {
+        if (o && o.locId && o.speciesCode) keys.add(`${o.locId}|${o.speciesCode}`);
+    }
+    return keys;
+}
+
+/**
  * Process observations to get unique species with counts
  * @param {Array} observations - Raw observation array from eBird
- * @param {Set} notableSpeciesCodes - Set of species codes that are notable
+ * @param {Set} notableSpeciesCodes - Notable lookup: `locId|speciesCode` keys from
+ *   buildNotableLocationKeys (location-specific), or plain species codes (matches anywhere)
  * @param {Set} lifeListCodes - Set of species codes on user's life list
  * @param {Set} lifeListNames - Set of lowercase common names on user's life list
  * @returns {Array} Processed bird list
@@ -386,7 +418,7 @@ export function processObservations(observations, notableSpeciesCodes = new Set(
                 sciName: obs.sciName,
                 count: obs.howMany || 1,
                 lastSeen: obs.obsDt,
-                isNotable: notableSpeciesCodes.has(code),
+                isNotable: notableSpeciesCodes.has(`${obs.locId}|${code}`) || notableSpeciesCodes.has(code),
                 isLifer: hasLifeList && !onLifeList,
                 confidence: getConfidenceTier(obs.obsDt)
             });

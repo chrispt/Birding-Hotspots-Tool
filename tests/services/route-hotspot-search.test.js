@@ -1,6 +1,8 @@
 import { assert } from '../run-tests.js';
 import {
     buildRouteSamplePoints,
+    dedupeObservations,
+    limitSamplePoints,
     dedupeHotspotsById,
     filterHotspotsByRouteDistance,
     rankHotspotsForEnrichment,
@@ -181,4 +183,26 @@ export async function testSortEnrichedRouteHotspotsIgnoresLifersWhenDisabled() {
 
     const sorted = sortEnrichedRouteHotspots(hotspots);
     assert(sorted[0].locId === 'noLifer', 'Without boostLifers, ordering should fall back to species count as before');
+}
+
+export async function testDedupeObservationsRemovesOverlapDuplicates() {
+    const a = { subId: 'S1', speciesCode: 'x', locId: 'L1' };
+    const aAgain = { subId: 'S1', speciesCode: 'x', locId: 'L1' };
+    const b = { subId: 'S1', speciesCode: 'y', locId: 'L1' };
+    const noSub1 = { locId: 'L2', speciesCode: 'x', obsDt: '2026-08-01 07:00' };
+    const noSub2 = { locId: 'L2', speciesCode: 'x', obsDt: '2026-08-01 07:00' };
+    const merged = dedupeObservations([[a, b], [aAgain, noSub1], [noSub2]]);
+
+    assert(merged.length === 3, `Expected 3 unique records, got ${merged.length}`);
+}
+
+export async function testLimitSamplePointsKeepsEndpointsAndCap() {
+    const points = Array.from({ length: 9 }, (_, i) => ({ lat: i, lng: i }));
+    const limited = limitSamplePoints(points, 5);
+
+    assert(limited.length === 5, `Expected 5 points, got ${limited.length}`);
+    assert(limited[0] === points[0], 'First point must be kept');
+    assert(limited[4] === points[8], 'Last point must be kept (slice() would drop it)');
+    assert(limitSamplePoints(points.slice(0, 3), 5).length === 3, 'Short lists pass through');
+    assert(limitSamplePoints(points, 1).length === 1, 'Cap of 1 returns a single point');
 }

@@ -14,17 +14,20 @@ const WEATHER_CACHE_TTL_MS = 60 * 60 * 1000;
 const WEATHER_MAX_ENTRIES = 50;
 
 /**
- * Build a weather cache key from coordinates.
+ * Build a weather cache key from coordinates (and, for a forecast, the date).
  * Freshness is already enforced by WEATHER_CACHE_TTL_MS on read, so the key
  * doesn't need an hour component — an hour bucketed off the browser's own
  * timezone would be wrong for a traveler looking at a hotspot in a
- * different one anyway.
+ * different one anyway. Forecasts add the date so a Saturday forecast is
+ * never served for Sunday (or for "today's" current conditions).
  * @param {number} lat
  * @param {number} lng
+ * @param {string|null} [dateISO] - YYYY-MM-DD for a forecast, null for current conditions
  * @returns {string}
  */
-function getWeatherCacheKey(lat, lng) {
-    return `${lat.toFixed(2)},${lng.toFixed(2)}`;
+export function getWeatherCacheKey(lat, lng, dateISO = null) {
+    const base = `${lat.toFixed(2)},${lng.toFixed(2)}`;
+    return dateISO ? `${base}@${dateISO}` : base;
 }
 
 /**
@@ -270,6 +273,8 @@ function parseSunTimes(daily, utcOffsetSeconds) {
  */
 export function getGoldenHourStatus(weather) {
     if (!weather?.sunriseDate || !weather?.sunsetDate) return null;
+    // A forecast for another day says nothing about the golden hour right now
+    if (weather.forecastDate) return null;
 
     const now = new Date();
     const morningEnd = new Date(weather.sunriseDate.getTime() + 3600000);
@@ -355,13 +360,178 @@ export async function getWeatherForLocation(lat, lng, signal) {
 }
 
 /**
+ * Average the non-null numbers in a list, or null if there are none.
+ * @param {Array<number|null|undefined>} values
+ * @returns {number|null}
+ */
+function averageOf(values) {
+    const nums = values.filter(v => typeof v === 'number' && Number.isFinite(v));
+    return nums.length ? nums.reduce((a, b) => a + b, 0) / nums.length : null;
+}
+
+/**
+ * Summarize a forecast's early-morning birding window (sunrise to sunrise + 4h)
+ * into the same shape getWeatherForLocation returns for current conditions, so
+ * getBirdingConditionScore and the weather UI work unchanged.
+ *
+ * Hourly timestamps and sunrise are both wall-clock strings local to the
+ * hotspot (Open-Meteo timezone=auto), so they are compared as strings parsed
+ * the same way and the browser's own timezone never enters into it.
+ * Weather code is the most frequent code in the window (ties go to the more
+ * severe, higher code); wind direction is a vector average.
+ * @param {Object} hourly - Open-Meteo hourly block: time[], temperature_2m[],
+ *   precipitation_probability[], weather_code[], wind_speed_10m[] and optionally
+ *   relative_humidity_2m[], wind_direction_10m[], precipitation[]
+ * @param {string} sunriseISO - Local sunrise, e.g. "2026-09-12T06:42"
+ * @param {number} [windowHours=4] - Length of the window after sunrise
+ * @returns {Object|null} Weather summary, or null if the window has no data
+ */
+export function summarizeBirdingWindow(hourly, sunriseISO, windowHours = 4) {
+    if (!hourly || !Array.isArray(hourly.time) || hourly.time.length === 0) return null;
+
+    let startMs = sunriseISO ? Date.parse(`${sunriseISO}Z`) : NaN;
+    if (!Number.isFinite(startMs)) {
+        // No sunrise: assume 6 AM local on the first forecast day
+        startMs = Date.parse(`${hourly.time[0].slice(0, 10)}T06:00Z`);
+    }
+    const endMs = startMs + windowHours * 3600000;
+
+    const indices = [];
+    hourly.time.forEach((t, i) => {
+        const ms = Date.parse(`${t}Z`);
+        if (ms >= startMs && ms <= endMs) indices.push(i);
+    });
+    if (indices.length === 0) return null;
+
+    const pick = (key) => (hourly[key] ? indices.map(i => hourly[key][i]) : []);
+
+    const temp = averageOf(pick('temperature_2m'));
+    if (temp === null) return null;
+    const wind = averageOf(pick('wind_speed_10m')) ?? 0;
+    const precipProb = averageOf(pick('precipitation_probability')) ?? 0;
+    const precipProbs = pick('precipitation_probability').filter(p => typeof p === 'number' && Number.isFinite(p));
+    const precipProbMax = precipProbs.length ? Math.max(...precipProbs) : 0;
+    const humidity = averageOf(pick('relative_humidity_2m')) ?? 0;
+    const precip = averageOf(pick('precipitation')) ?? 0;
+
+    // Most frequent weather code (ties to the higher, more severe code)
+    const codeCounts = new Map();
+    pick('weather_code').forEach(c => {
+        if (typeof c === 'number') codeCounts.set(c, (codeCounts.get(c) || 0) + 1);
+    });
+    let weatherCode = 0;
+    let best = -1;
+    for (const [code, count] of codeCounts) {
+        if (count > best || (count === best && code > weatherCode)) {
+            weatherCode = code;
+            best = count;
+        }
+    }
+
+    // Vector-average wind direction so 350 and 10 degrees average to north
+    const dirs = pick('wind_direction_10m').filter(d => typeof d === 'number');
+    let windDirectionDegrees = 0;
+    if (dirs.length) {
+        const x = dirs.reduce((a, d) => a + Math.cos(d * Math.PI / 180), 0);
+        const y = dirs.reduce((a, d) => a + Math.sin(d * Math.PI / 180), 0);
+        windDirectionDegrees = Math.round(((Math.atan2(y, x) * 180 / Math.PI) + 360) % 360);
+    }
+
+    const info = getWeatherInfo(weatherCode);
+    return {
+        temperatureC: Math.round(temp),
+        temperatureF: celsiusToFahrenheit(temp),
+        humidity: Math.round(humidity),
+        precipitation: Math.round(precip * 10) / 10,
+        precipitationProbability: Math.round(precipProb),
+        precipProbabilityMax: Math.round(precipProbMax),
+        weatherCode,
+        description: info.description,
+        icon: info.icon,
+        condition: info.condition,
+        windSpeedKmh: Math.round(wind),
+        windSpeedMph: kmhToMph(wind),
+        windDirection: getWindDirection(windDirectionDegrees),
+        windDirectionDegrees
+    };
+}
+
+/**
+ * Label for a planned-date forecast, e.g. "Saturday morning forecast".
+ * @param {string} dateISO - YYYY-MM-DD
+ * @returns {string}
+ */
+export function formatForecastLabel(dateISO) {
+    const [y, m, d] = String(dateISO).split('-').map(Number);
+    const date = new Date(y, m - 1, d);
+    if (Number.isNaN(date.getTime())) return 'Morning forecast';
+    return `${date.toLocaleDateString('en-US', { weekday: 'long' })} morning forecast`;
+}
+
+/**
+ * Fetch the early-morning forecast for one location on a future date.
+ * @param {number} lat - Latitude
+ * @param {number} lng - Longitude
+ * @param {string} dateISO - Target day, YYYY-MM-DD
+ * @param {AbortSignal} [signal] - Optional external abort signal
+ * @returns {Promise<Object|null>} Weather data (with forecastDate) or null
+ */
+export async function getForecastForLocation(lat, lng, dateISO, signal) {
+    const cacheKey = getWeatherCacheKey(lat, lng, dateISO);
+    const cached = getWeatherFromCache(cacheKey);
+    if (cached !== null) return cached;
+
+    const params = new URLSearchParams({
+        latitude: lat.toFixed(4),
+        longitude: lng.toFixed(4),
+        hourly: 'temperature_2m,precipitation_probability,weather_code,wind_speed_10m,relative_humidity_2m,wind_direction_10m,precipitation',
+        daily: 'sunrise,sunset',
+        temperature_unit: 'celsius',
+        wind_speed_unit: 'kmh',
+        timezone: 'auto',
+        start_date: dateISO,
+        end_date: dateISO
+    });
+
+    try {
+        const response = await fetch(
+            `${OPEN_METEO_BASE}?${params}`,
+            signal ? { signal } : undefined
+        );
+
+        if (!response.ok) {
+            throw new Error(`Weather API error: ${response.status}`);
+        }
+
+        const data = await response.json();
+        const sunrise = data.daily?.sunrise?.[0];
+        const summary = summarizeBirdingWindow(data.hourly, sunrise);
+        if (!summary) return null;
+
+        const result = {
+            ...summary,
+            ...parseSunTimes(data.daily, data.utc_offset_seconds || 0),
+            forecastDate: dateISO
+        };
+        setWeatherInCache(cacheKey, result);
+        return result;
+    } catch (error) {
+        if (error.name === 'AbortError') throw error; // propagate cancel
+        console.warn(`Forecast fetch failed for ${lat}, ${lng}:`, error);
+        return null;
+    }
+}
+
+/**
  * Fetch weather data for multiple locations in parallel
  * @param {Array<{lat: number, lng: number}>} locations - Array of locations
  * @param {Function} onProgress - Progress callback (current, total)
  * @param {AbortSignal} [signal] - Optional external abort signal
+ * @param {string|null} [dateISO] - YYYY-MM-DD to fetch that day's morning forecast
+ *   instead of current conditions (null keeps the current-conditions behaviour)
  * @returns {Promise<Array>} Array of weather data (or null for failed requests)
  */
-export async function getWeatherForLocations(locations, onProgress = null, signal = null) {
+export async function getWeatherForLocations(locations, onProgress = null, signal = null, dateISO = null) {
     // Process in batches to avoid overwhelming the API
     const batchSize = 10;
     const results = [];
@@ -369,7 +539,9 @@ export async function getWeatherForLocations(locations, onProgress = null, signa
     for (let i = 0; i < locations.length; i += batchSize) {
         if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
         const batch = locations.slice(i, i + batchSize);
-        const batchPromises = batch.map(loc => getWeatherForLocation(loc.lat, loc.lng, signal));
+        const batchPromises = batch.map(loc => dateISO
+            ? getForecastForLocation(loc.lat, loc.lng, dateISO, signal)
+            : getWeatherForLocation(loc.lat, loc.lng, signal));
         const batchResults = await Promise.all(batchPromises);
         results.push(...batchResults);
 
@@ -389,9 +561,10 @@ export async function getWeatherForLocations(locations, onProgress = null, signa
 /**
  * Get overall birding conditions summary for a set of weather data
  * @param {Array} weatherDataArray - Array of weather data objects
+ * @param {string} [periodPhrase] - Period the message refers to, e.g. 'today' or 'Saturday morning'
  * @returns {Object} Summary with average conditions and recommendation
  */
-export function getOverallBirdingConditions(weatherDataArray) {
+export function getOverallBirdingConditions(weatherDataArray, periodPhrase = 'today') {
     const validData = weatherDataArray.filter(w => w !== null);
 
     if (validData.length === 0) {
@@ -405,16 +578,16 @@ export function getOverallBirdingConditions(weatherDataArray) {
     let rating, message;
     if (avgScore >= 80) {
         rating = 'excellent';
-        message = 'Excellent birding conditions today';
+        message = `Excellent birding conditions ${periodPhrase}`;
     } else if (avgScore >= 60) {
         rating = 'good';
-        message = 'Good birding conditions today';
+        message = `Good birding conditions ${periodPhrase}`;
     } else if (avgScore >= 40) {
         rating = 'fair';
         message = 'Fair birding conditions - some weather factors to consider';
     } else {
         rating = 'poor';
-        message = 'Challenging birding conditions today';
+        message = `Challenging birding conditions ${periodPhrase}`;
     }
 
     return { rating, message, score: Math.round(avgScore) };

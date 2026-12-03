@@ -47,6 +47,24 @@ export function buildRouteSamplePoints(routeCoords, routeDistanceKm, maxPoints, 
 }
 
 /**
+ * Reduce sample points to at most maxPoints, spread evenly and always
+ * keeping the first and last point (unlike slice(), never drops the end).
+ * @param {Array} points - Sample points in route order
+ * @param {number} maxPoints - Maximum points to keep (min 1)
+ * @returns {Array} At most maxPoints points
+ */
+export function limitSamplePoints(points, maxPoints) {
+    const max = Math.max(1, Math.floor(maxPoints));
+    if (points.length <= max) return points;
+    if (max === 1) return [points[0]];
+    const picked = [];
+    for (let i = 0; i < max; i++) {
+        picked.push(points[Math.round(i * (points.length - 1) / (max - 1))]);
+    }
+    return picked;
+}
+
+/**
  * Merge hotspot arrays from multiple sample points, deduping by locId.
  * @param {Array<Array>} hotspotArrays - One eBird hotspot array per sample point
  * @returns {Array} Deduped, flattened hotspot array
@@ -58,6 +76,27 @@ export function dedupeHotspotsById(hotspotArrays) {
             if (!seen.has(hotspot.locId)) {
                 seen.set(hotspot.locId, hotspot);
             }
+        }
+    }
+    return [...seen.values()];
+}
+
+/**
+ * Merge observation arrays from multiple sample points, dropping duplicates
+ * (overlapping search circles return the same record more than once).
+ * Records are keyed by checklist (subId) plus species, falling back to
+ * location, species and observation time when subId is missing.
+ * @param {Array<Array>} observationArrays - One eBird observation array per sample point
+ * @returns {Array} Deduped, flattened observation array
+ */
+export function dedupeObservations(observationArrays) {
+    const seen = new Map();
+    for (const observations of observationArrays) {
+        for (const obs of observations || []) {
+            const key = obs.subId
+                ? `${obs.subId}|${obs.speciesCode}`
+                : `${obs.locId}|${obs.speciesCode}|${obs.obsDt}`;
+            if (!seen.has(key)) seen.set(key, obs);
         }
     }
     return [...seen.values()];

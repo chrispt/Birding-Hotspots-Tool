@@ -3168,6 +3168,15 @@ details.about-section[open] .about-chevron {
     margin: 0 20px 12px;
 }
 
+.weather-forecast-label {
+    flex-basis: 100%;
+    font-size: 0.75rem;
+    font-weight: 700;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+    color: var(--text-secondary);
+}
+
 .weather-main {
     display: flex;
     align-items: center;
@@ -4120,6 +4129,49 @@ details.about-section[open] .about-chevron {
     display: flex;
     flex-direction: column;
     gap: 8px;
+}
+
+/* Plan-for date chips */
+.plan-date-options {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+}
+
+.plan-date-picker {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+}
+
+.plan-date-label {
+    font-size: 0.8125rem;
+    font-weight: 600;
+    color: var(--text-secondary);
+}
+
+.plan-date-picker .select-input {
+    min-height: 44px;
+    box-sizing: border-box;
+    background: var(--card-bg);
+    color: var(--text-primary);
+    font-family: inherit;
+}
+
+.plan-date-error {
+    color: var(--error);
+}
+
+/* Native date picker icon follows the theme */
+@media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) .plan-date-picker .select-input {
+        color-scheme: dark;
+    }
+}
+
+[data-theme="dark"] .plan-date-picker .select-input {
+    color-scheme: dark;
 }
 
 /* Select input */
@@ -5985,6 +6037,49 @@ details.about-section[open] .about-chevron {
     color: var(--text-light);
 }
 
+.hotspot-checklists {
+    padding: 10px 20px;
+    border-top: 1px solid var(--border-color);
+}
+
+.hotspot-checklists-title {
+    font-size: 0.8125rem;
+    font-weight: 600;
+    color: var(--text-secondary);
+    margin: 0 0 6px 0;
+}
+
+.hotspot-checklists-body .help-text {
+    margin: 0 0 6px 0;
+}
+
+.hotspot-checklists-list {
+    padding: 0;
+    margin: 0;
+    list-style: none;
+}
+
+.hotspot-checklists-list li {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 0.875rem;
+    color: var(--text-secondary);
+}
+
+.hotspot-checklists-list .hotspot-checklist-date {
+    flex: 1;
+}
+
+.hotspot-checklists-list .checklist-link,
+.hotspot-checklists-retry {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-height: 44px;
+    min-width: 44px;
+}
+
 @media (max-width: 600px) {
     /* The header becomes a column here; a flex-basis of 260px would be
        read as height, so let the title block size to its content */
@@ -6285,4 +6380,20 @@ details.about-section[open] .about-chevron {
         padding: 12px 2px;
         margin: -12px 0;
     }
+}
+
+.far-away-badge {
+    display: inline-flex;
+    align-items: center;
+    padding: 1px 8px;
+    border-radius: 999px;
+    border: 1px solid var(--border-color, currentColor);
+    font-size: 0.75rem;
+    font-weight: 700;
+    color: var(--text-primary);
+    background: var(--card-bg-muted);
+}
+
+.route-weather-note {
+    margin-top: 4px;
 }

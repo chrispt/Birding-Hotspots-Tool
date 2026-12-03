@@ -4,6 +4,7 @@
  */
 
 import { CONFIG } from '../utils/constants.js';
+import { calculateDistance } from '../utils/formatters.js';
 
 const { DB_NAME, DB_VERSION, STORE_NAME, CACHE_EXPIRY_DAYS } = CONFIG.SPECIES_DB;
 
@@ -100,6 +101,60 @@ export async function cacheTaxonomy(taxonomy) {
         if (db) db.close();
         console.warn('Could not cache taxonomy:', e);
     }
+}
+
+/**
+ * Group raw eBird observations by location.
+ * @param {Array} observations - eBird observation records
+ * @returns {Array} One entry per location, most recently seen first
+ */
+export function groupObservationsByLocation(observations) {
+    const locationMap = new Map();
+
+    for (const obs of observations || []) {
+        const locId = obs.locId;
+
+        if (!locationMap.has(locId)) {
+            locationMap.set(locId, {
+                locId,
+                name: obs.locName,
+                lat: obs.lat,
+                lng: obs.lng,
+                isHotspot: obs.locationPrivate === false,
+                lastSeen: obs.obsDt,
+                observationCount: 1,
+                highestCount: obs.howMany || 1,
+                observations: [obs]
+            });
+        } else {
+            const loc = locationMap.get(locId);
+            loc.observationCount++;
+            loc.highestCount = Math.max(loc.highestCount, obs.howMany || 1);
+            if (obs.obsDt > loc.lastSeen) {
+                loc.lastSeen = obs.obsDt;
+            }
+            loc.observations.push(obs);
+        }
+    }
+
+    // Convert to array and sort by most recent sighting
+    return Array.from(locationMap.values())
+        .sort((a, b) => new Date(b.lastSeen) - new Date(a.lastSeen));
+}
+
+/**
+ * Attach straight-line distance (km) from a point to each sighting location
+ * and sort nearest first. Mutates and returns the given array.
+ * @param {Array} sightings - Locations with lat/lng
+ * @param {number} lat - Origin latitude
+ * @param {number} lng - Origin longitude
+ * @returns {Array} The same array, with `.distance` set, sorted ascending
+ */
+export function sortSightingsByDistance(sightings, lat, lng) {
+    sightings.forEach(s => {
+        s.distance = calculateDistance(lat, lng, s.lat, s.lng);
+    });
+    return sightings.sort((a, b) => a.distance - b.distance);
 }
 
 /**
@@ -280,38 +335,26 @@ export class SpeciesSearch {
             speciesCode, lat, lng, radius, daysBack
         );
 
-        // Group by location
-        const locationMap = new Map();
+        return groupObservationsByLocation(observations);
+    }
 
-        for (const obs of observations) {
-            const locId = obs.locId;
-
-            if (!locationMap.has(locId)) {
-                locationMap.set(locId, {
-                    locId,
-                    name: obs.locName,
-                    lat: obs.lat,
-                    lng: obs.lng,
-                    isHotspot: obs.locationPrivate === false,
-                    lastSeen: obs.obsDt,
-                    observationCount: 1,
-                    highestCount: obs.howMany || 1,
-                    observations: [obs]
-                });
-            } else {
-                const loc = locationMap.get(locId);
-                loc.observationCount++;
-                loc.highestCount = Math.max(loc.highestCount, obs.howMany || 1);
-                if (obs.obsDt > loc.lastSeen) {
-                    loc.lastSeen = obs.obsDt;
-                }
-                loc.observations.push(obs);
-            }
-        }
-
-        // Convert to array and sort by most recent sighting
-        return Array.from(locationMap.values())
-            .sort((a, b) => new Date(b.lastSeen) - new Date(a.lastSeen));
+    /**
+     * Find the nearest recent reports of a species outside the normal search
+     * range, using eBird's nearest-observations endpoint. Locations come back
+     * grouped, with a straight-line `distance` (km) from the given point, and
+     * sorted nearest first.
+     * @param {string} speciesCode - eBird species code
+     * @param {number} lat - Latitude of the search origin
+     * @param {number} lng - Longitude of the search origin
+     * @param {number} [maxResults=10] - Maximum raw observations to request
+     * @param {number} [daysBack=30] - Days to look back
+     * @returns {Promise<Array>} Locations with `distance`, nearest first
+     */
+    async findNearestSpeciesSightings(speciesCode, lat, lng, maxResults = 10, daysBack = 30) {
+        const observations = await this.ebirdApi.getNearestSpeciesObservations(
+            speciesCode, lat, lng, daysBack, maxResults
+        );
+        return sortSightingsByDistance(groupObservationsByLocation(observations), lat, lng);
     }
 
     /**

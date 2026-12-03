@@ -211,14 +211,26 @@ export async function buildItinerary(start, end, hotspots, options = {}) {
     // Fallback to simple routing if optimization fails
     if (!route) {
         if (onProgress) onProgress('Using fallback routing...', 50);
-        route = await getRouteThrough(waypoints);
+        // The optimizer adds the return leg implicitly for round trips, but the
+        // plain router only follows the points it is given, so append the
+        // return-to-start point explicitly.
+        const fallbackWaypoints = isRoundTrip
+            ? [...waypoints, {
+                lat: end.lat,
+                lng: end.lng,
+                name: 'End',
+                type: 'end',
+                address: end.address
+            }]
+            : waypoints;
+        route = await getRouteThrough(fallbackWaypoints);
 
         if (!route) {
             throw new Error('Could not calculate a route for this itinerary right now. This can happen if the routing service is temporarily unavailable - please try again in a moment.');
         }
 
         // Add stops info to fallback route
-        route.stops = waypoints.map((wp, i) => ({
+        route.stops = fallbackWaypoints.map((wp, i) => ({
             ...wp,
             optimizedOrder: i,
             originalIndex: i

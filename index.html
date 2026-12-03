@@ -298,6 +298,7 @@
                     <input type="range" id="routeMaxDetour" class="range-input" min="3" max="15" value="5" step="2" aria-label="Maximum detour distance from route">
                 </div>
                 <p class="help-text">We'll find birding hotspots within your detour distance from the driving route</p>
+                <p class="help-text route-weather-note" id="routeWeatherNote">Weather in route mode shows current conditions.</p>
 
                 <!-- Target Species Filter -->
                 <div class="input-group route-option">
@@ -419,7 +420,24 @@
                     </svg>
                 </button>
                 <div id="advancedOptionsContent" class="collapsible-content collapsed">
-                    <p class="help-text advanced-options-note">Your choices here are remembered on this device.</p>
+                    <p class="help-text advanced-options-note">Your choices here are remembered on this device (except the planned date).</p>
+                    <!-- Plan for a date -->
+                    <div class="advanced-option-group" id="planDateSection">
+                        <fieldset class="fieldset-reset">
+                            <legend class="advanced-option-label has-tooltip tooltip-left" data-tooltip="See the early-morning forecast for a day up to 15 days ahead instead of current conditions. Bird reports are always from the last 30 days.">Plan for</legend>
+                            <div class="plan-date-options">
+                                <button type="button" class="filter-chip" id="planDateToday" data-plan="today" aria-pressed="true">Today</button>
+                                <button type="button" class="filter-chip" id="planDateTomorrow" data-plan="tomorrow" aria-pressed="false">Tomorrow</button>
+                                <label class="plan-date-picker" for="planDateInput">
+                                    <span class="plan-date-label">Pick a date</span>
+                                    <input type="date" id="planDateInput" class="select-input" aria-describedby="planDateNote planDateError">
+                                </label>
+                            </div>
+                            <p class="help-text hidden" id="planDateNote"></p>
+                            <p class="help-text plan-date-error hidden" id="planDateError" role="alert"></p>
+                        </fieldset>
+                    </div>
+
                     <!-- Sort Options -->
                     <div class="advanced-option-group" id="sortOptionsSection">
                         <fieldset class="fieldset-reset">
